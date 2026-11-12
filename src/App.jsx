@@ -636,6 +636,7 @@ export default function App() {
   const [goldRates, setGoldRates] = useState([]);
   const [maintenanceExpenses, setMaintenanceExpenses] = useState([]);
   const [bankInterest, setBankInterest] = useState([]);
+  const [lateFeeEntries, setLateFeeEntries] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [splashDone, setSplashDone] = useState(false);
   const [connError, setConnError] = useState(false);
@@ -661,7 +662,7 @@ export default function App() {
   /* ---------------- Supabase: fetch + realtime ---------------- */
 
   const fetchAll = useCallback(async () => {
-    const [membersRes, paymentsRes, lateFeesRes, noticesRes, activityRes, goldRatesRes, expensesRes, interestRes] = await Promise.all([
+    const [membersRes, paymentsRes, lateFeesRes, noticesRes, activityRes, goldRatesRes, expensesRes, interestRes, lateFeeEntriesRes] = await Promise.all([
       supabase.from("members").select("*").order("id"),
       supabase.from("payments").select("*"),
       supabase.from("late_fees").select("*"),
@@ -670,9 +671,10 @@ export default function App() {
       supabase.from("gold_rates").select("*").order("rate_date", { ascending: true }),
       supabase.from("maintenance_expenses").select("*").order("expense_date", { ascending: false }),
       supabase.from("bank_interest").select("*").order("entry_date", { ascending: false }),
+      supabase.from("late_fee_entries").select("*").order("entry_date", { ascending: false }).order("created_at", { ascending: false }),
     ]);
 
-    if (membersRes.error || paymentsRes.error || lateFeesRes.error || noticesRes.error || activityRes.error || goldRatesRes.error || expensesRes.error || interestRes.error) {
+    if (membersRes.error || paymentsRes.error || lateFeesRes.error || noticesRes.error || activityRes.error || goldRatesRes.error || expensesRes.error || interestRes.error || lateFeeEntriesRes.error) {
       setConnError(true);
       return null;
     }
@@ -714,6 +716,7 @@ export default function App() {
       goldRates: goldRatesRes.data || [],
       maintenanceExpenses: expensesRes.data || [],
       bankInterest: interestRes.data || [],
+      lateFeeEntries: lateFeeEntriesRes.data || [],
     };
   }, []);
 
@@ -735,6 +738,7 @@ export default function App() {
         setGoldRates(d.goldRates);
         setMaintenanceExpenses(d.maintenanceExpenses);
         setBankInterest(d.bankInterest);
+        setLateFeeEntries(d.lateFeeEntries);
       }
       if (!cancelled) setLoaded(true);
     })();
@@ -757,6 +761,7 @@ export default function App() {
         setGoldRates(d.goldRates);
         setMaintenanceExpenses(d.maintenanceExpenses);
         setBankInterest(d.bankInterest);
+        setLateFeeEntries(d.lateFeeEntries);
       }
     };
 
@@ -770,6 +775,7 @@ export default function App() {
       .on("postgres_changes", { event: "*", schema: "public", table: "gold_rates" }, refetch)
       .on("postgres_changes", { event: "*", schema: "public", table: "maintenance_expenses" }, refetch)
       .on("postgres_changes", { event: "*", schema: "public", table: "bank_interest" }, refetch)
+      .on("postgres_changes", { event: "*", schema: "public", table: "late_fee_entries" }, refetch)
       .subscribe();
 
     return () => { supabase.removeChannel(channel); };
@@ -1221,6 +1227,50 @@ export default function App() {
     }
   };
 
+  // Dated late-fee entry with a description. Each entry is saved in the
+  // late_fee_entries ledger AND added to the member's running charged total
+  // (late_fees.amount), so every existing equity/outstanding calculation
+  // keeps working unchanged.
+  const doAddLateFeeEntry = async (memberId, amount, dateStr, description) => {
+    const member = members.find((m) => m.id === memberId);
+    const name = member ? member.name : "a member";
+    const { error: entryErr } = await supabase
+      .from("late_fee_entries")
+      .insert({ member_id: memberId, amount, entry_date: dateStr, description });
+    if (entryErr) { showToast("Couldn't save late fee entry"); return false; }
+    const newTotal = (lateFees[memberId] || 0) + amount;
+    const { error } = await supabase
+      .from("late_fees")
+      .upsert({ member_id: memberId, amount: newTotal }, { onConflict: "member_id" });
+    if (error) {
+      showToast("Entry saved, but couldn't update the total — use Edit Late Fee");
+      return false;
+    }
+    showToast("Late fee recorded");
+    logActivity(`Late fee charged to ${name}: ${fmt(amount)} on ${dateStr} — ${description}`);
+    notifyAll("Penalty Charged", `${name} was charged a ${fmt(amount)} penalty`);
+    return true;
+  };
+
+  const doDeleteLateFeeEntry = async (entry) => {
+    const member = members.find((m) => m.id === entry.member_id);
+    const name = member ? member.name : "a member";
+    const alreadyPaid = lateFeesPaid[entry.member_id] || 0;
+    const newTotal = Math.max(0, (lateFees[entry.member_id] || 0) - Number(entry.amount));
+    if (newTotal < alreadyPaid) {
+      showToast(`Can't remove — ${fmt(alreadyPaid)} was already paid against this member's late fees`);
+      return;
+    }
+    const { error: delErr } = await supabase.from("late_fee_entries").delete().eq("id", entry.id);
+    if (delErr) { showToast("Couldn't remove late fee entry"); return; }
+    const { error } = await supabase
+      .from("late_fees")
+      .upsert({ member_id: entry.member_id, amount: newTotal }, { onConflict: "member_id" });
+    if (error) { showToast("Entry removed, but couldn't update the total — use Edit Late Fee"); return; }
+    showToast("Late fee entry removed");
+    logActivity(`Removed late fee entry for ${name}: ${fmt(entry.amount)} on ${entry.entry_date} — ${entry.description || ""}`);
+  };
+
   // Records how much late fee a member has actually PAID (a running total,
   // like Edit Late Fee). It never touches the monthly payments table, so it
   // can't count as an installment or shrink anyone's pending dues.
@@ -1511,6 +1561,9 @@ export default function App() {
           isAdmin={isAdmin}
           onClose={() => setSelectedMember(null)}
           onEditLateFee={() => setModal({ type: "editLateFee", payload: selectedMember })}
+          lateFeeEntries={lateFeeEntries.filter((e) => e.member_id === selectedMember.id)}
+          onAddLateFeeEntry={() => setModal({ type: "addLateFeeEntry", payload: selectedMember })}
+          onDeleteLateFeeEntry={(entry) => setModal({ type: "confirmDeleteLateFeeEntry", payload: entry })}
           onRecordLateFeePaid={() => setModal({ type: "editLateFeePaid", payload: selectedMember })}
           onEditShares={() => setModal({ type: "editShares", payload: selectedMember })}
           onEditMonth={(month) => setModal({ type: "editPayment", payload: { member: selectedMember, month } })}
@@ -1565,6 +1618,23 @@ export default function App() {
           initial={lateFees[modal.payload.id] || 0}
           onClose={() => setModal(null)}
           onSave={async (val) => { await doSetLateFee(modal.payload.id, val); setModal(null); }}
+        />
+      )}
+      {modal?.type === "addLateFeeEntry" && (
+        <AddLateFeeEntryModal
+          member={modal.payload}
+          onClose={() => setModal(null)}
+          onSave={async (amount, dateStr, description) => {
+            const ok = await doAddLateFeeEntry(modal.payload.id, amount, dateStr, description);
+            if (ok !== false) setModal(null);
+          }}
+        />
+      )}
+      {modal?.type === "confirmDeleteLateFeeEntry" && (
+        <ConfirmDeleteLateFeeEntryModal
+          entry={modal.payload}
+          onClose={() => setModal(null)}
+          onConfirm={async () => { await doDeleteLateFeeEntry(modal.payload); setModal(null); }}
         />
       )}
       {modal?.type === "editLateFeePaid" && (
@@ -3701,7 +3771,7 @@ function ActivityTab({ activityLog }) {
   );
 }
 
-function MemberDetailModal({ member, stats, tier, payments, receipts, lateFeeReceipts = [], onUploadLateFeeReceipt, onRemoveLateFeeReceipt, badges, isAdmin, onClose, onEditLateFee, onRecordLateFeePaid, onEditShares, onEditMonth, onUploadReceipt, onRemoveReceipt }) {
+function MemberDetailModal({ member, stats, tier, payments, receipts, lateFeeReceipts = [], onUploadLateFeeReceipt, onRemoveLateFeeReceipt, badges, isAdmin, onClose, onEditLateFee, lateFeeEntries = [], onAddLateFeeEntry, onDeleteLateFeeEntry, onRecordLateFeePaid, onEditShares, onEditMonth, onUploadReceipt, onRemoveReceipt }) {
   return (
     <ModalShell onClose={onClose} align="bottom">
       <div style={{ padding: "22px 20px 28px" }}>
@@ -3767,9 +3837,44 @@ function MemberDetailModal({ member, stats, tier, payments, receipts, lateFeeRec
             Kept separate from installments. Any unpaid amount is deducted from equity automatically.
           </div>
           {isAdmin && (
-            <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+              <button onClick={onAddLateFeeEntry} className="bff-editbtn">Record Late Fee</button>
               <button onClick={onEditLateFee} className="bff-editbtn">Edit Late Fee</button>
               <button onClick={onRecordLateFeePaid} className="bff-editbtn">Record Payment</button>
+            </div>
+          )}
+
+          {lateFeeEntries.length > 0 && (
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid rgba(248,113,113,0.2)" }}>
+              <div style={{ fontSize: 11, color: "#8b93a7", marginBottom: 8, display: "flex", alignItems: "center", gap: 4 }}>
+                <Calendar size={11} /> Late fee history
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {lateFeeEntries.map((e) => (
+                  <div key={e.id} style={{
+                    display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8,
+                    padding: "9px 12px", borderRadius: 10, background: "rgba(255,255,255,0.03)",
+                    border: "1px solid rgba(255,255,255,0.06)",
+                  }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 13, color: "#e2e6f0", fontWeight: 600, wordBreak: "break-word" }}>{e.description || "Late fee"}</div>
+                      <div style={{ fontSize: 11, color: "#5b6478", marginTop: 2 }}>{e.entry_date}</div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                      <span style={{ fontSize: 13, fontWeight: 700, color: "#f87171" }}>{fmt(e.amount)}</span>
+                      {isAdmin && (
+                        <button
+                          onClick={() => onDeleteLateFeeEntry(e)}
+                          title="Remove entry"
+                          style={receiptIconBtnStyle("#f87171", "rgba(248,113,113,0.08)", "rgba(248,113,113,0.25)")}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -3976,6 +4081,69 @@ function SummaryRow({ icon, label, value, color }) {
       </div>
       <span style={{ fontSize: 15.5, fontWeight: 700, color }}>{value}</span>
     </div>
+  );
+}
+
+function AddLateFeeEntryModal({ member, onClose, onSave }) {
+  const [amount, setAmount] = useState("");
+  const [dateStr, setDateStr] = useState(todayStamp());
+  const [description, setDescription] = useState("");
+
+  const submit = () => {
+    const amt = parseFloat(amount);
+    const trimmed = description.trim();
+    if (!amt || amt <= 0 || !dateStr || !trimmed) return;
+    onSave(amt, dateStr, trimmed);
+  };
+
+  return (
+    <ModalShell onClose={onClose}>
+      <div style={{ padding: 24 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18 }}>
+          <span style={{ fontSize: 17, fontWeight: 800, color: "#f4f6fb" }}>Record Late Fee</span>
+          <button onClick={onClose} style={closeBtnStyle}><X size={18} color="#8b93a7" /></button>
+        </div>
+        <div style={{ fontSize: 12, color: "#8b93a7", marginBottom: 16, lineHeight: 1.4 }}>
+          Adds a dated late fee for <strong style={{ color: "#f4f6fb" }}>{member.name}</strong>. The amount is added to their total charged.
+        </div>
+        <label style={labelStyle}>Amount (৳)</label>
+        <input autoFocus type="number" min="0" value={amount} onChange={(e) => setAmount(e.target.value)} style={{ ...inputStyle, marginBottom: 16 }} />
+        <label style={labelStyle}>Date</label>
+        <input type="date" value={dateStr} onChange={(e) => setDateStr(e.target.value)} style={{ ...inputStyle, marginBottom: 16 }} />
+        <label style={labelStyle}>Description</label>
+        <textarea
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          placeholder="e.g. October installment paid after the 10th"
+          rows={3}
+          style={{ ...inputStyle, marginBottom: 22, resize: "vertical", fontFamily: "inherit" }}
+        />
+        <button onClick={submit} className="bff-primarybtn">Save Late Fee</button>
+      </div>
+    </ModalShell>
+  );
+}
+
+function ConfirmDeleteLateFeeEntryModal({ entry, onClose, onConfirm }) {
+  return (
+    <ModalShell onClose={onClose}>
+      <div style={{ padding: 24 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 14 }}>
+          <div style={{ width: 38, height: 38, borderRadius: 10, background: "rgba(248,113,113,0.12)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <Trash2 size={18} color="#f87171" />
+          </div>
+          <span style={{ fontSize: 17, fontWeight: 800, color: "#f4f6fb" }}>Remove Late Fee Entry?</span>
+        </div>
+        <div style={{ fontSize: 14, color: "#8b93a7", marginBottom: 22, lineHeight: 1.5 }}>
+          Remove <strong style={{ color: "#f4f6fb" }}>{entry.description || "this entry"}</strong> ({fmt(entry.amount)}, {entry.entry_date})?
+          That amount will also be taken off the member's total late fee charged. This can't be undone.
+        </div>
+        <div style={{ display: "flex", gap: 10 }}>
+          <button onClick={onClose} className="bff-secondarybtn">Cancel</button>
+          <button onClick={onConfirm} className="bff-dangerbtn">Remove</button>
+        </div>
+      </div>
+    </ModalShell>
   );
 }
 
