@@ -169,43 +169,6 @@ function memberStats(member, payments, lateFees, elapsed, penaltyPool, totalShar
   };
 }
 
-// Strict FIFO debt waterfall: given a lump sum a member just paid, decide
-// which month(s) it actually settles. It walks the member's months oldest
-// first (September before October, etc.) and only tops up a month once
-// every earlier month's shortfall is fully covered — mirroring exactly how
-// computeOverdueAlert/memberStats already read "pastPendingDue" oldest-first.
-// Any leftover after every month through the target is fully settled lands
-// in the target month itself (or, if the target was already clear, in the
-// very next month), which is what makes an advance payment like paying
-// October ahead of time work with zero special-casing.
-// Returns a map of ONLY the month keys whose stored total actually changes.
-function allocatePaymentFIFO(member, existingPayments, elapsed, targetMonthKey, incomingAmount) {
-  const targetIdx = MONTHS.findIndex((mo) => mo.key === targetMonthKey);
-  const lastIdx = Math.max(elapsed - 1, targetIdx, 0);
-
-  let remaining = incomingAmount;
-  const changes = {};
-
-  for (let i = 0; i <= lastIdx; i++) {
-    if (remaining <= 0) break;
-    const monthKey = MONTHS[i].key;
-    const owed = member.shares * rateForMonth(i);
-    const currentlyPaid = existingPayments[monthKey] || 0;
-    const shortfall = Math.max(0, owed - currentlyPaid);
-    if (shortfall <= 0) continue;
-    const applied = Math.min(shortfall, remaining);
-    changes[monthKey] = currentlyPaid + applied;
-    remaining -= applied;
-  }
-
-  if (remaining > 0) {
-    const base = changes[targetMonthKey] ?? (existingPayments[targetMonthKey] || 0);
-    changes[targetMonthKey] = base + remaining;
-  }
-
-  return changes;
-}
-
 function initials(name) {
   return (name || "?").trim().charAt(0).toUpperCase();
 }
@@ -1004,61 +967,6 @@ export default function App() {
     }
   };
 
-  // Used by the "Record Payment" modal. The amount entered is money the
-  // member actually handed over today — not a direct overwrite of whichever
-  // cell was clicked. It's run through the FIFO waterfall first (oldest
-  // unpaid month settled before anything rolls into the clicked month), then
-  // every month that changed is written and summarized in one activity line.
-  // Clearing a cell (amount === 0) bypasses the waterfall entirely — that's
-  // a correction, not a new payment, so it only ever touches the one month.
-  const doRecordPaymentFIFO = async (memberId, targetMonthKey, amount) => {
-    const member = members.find((m) => m.id === memberId);
-    if (!member) { showToast("Couldn't save payment"); return; }
-
-    if (amount <= 0) {
-      await doSetPayment(memberId, targetMonthKey, amount);
-      return;
-    }
-
-    const existing = payments[memberId] || {};
-    const changes = allocatePaymentFIFO(member, existing, elapsed, targetMonthKey, amount);
-    const changedKeys = Object.keys(changes);
-    if (changedKeys.length === 0) return;
-
-    for (const monthKey of changedKeys) {
-      const { error } = await supabase
-        .from("payments")
-        .upsert(
-          { member_id: memberId, month_key: monthKey, amount: changes[monthKey], updated_at: new Date().toISOString() },
-          { onConflict: "member_id,month_key" }
-        );
-      if (error) { showToast("Couldn't save payment"); return; }
-    }
-
-    showToast("Payment recorded");
-    const sortedKeys = changedKeys
-      .sort((a, b) => MONTHS.findIndex((mo) => mo.key === a) - MONTHS.findIndex((mo) => mo.key === b));
-    const monthLabelOf = (monthKey) => {
-      const monthInfo = MONTHS.find((mo) => mo.key === monthKey);
-      return monthInfo ? `${monthInfo.label} ${monthInfo.year}` : monthKey;
-    };
-    const addedByMonth = sortedKeys.map((monthKey) => changes[monthKey] - (existing[monthKey] || 0));
-    const totalAdded = addedByMonth.reduce((s, v) => s + v, 0);
-
-    // Detailed per-month breakdown (with each month's own +amount) — for the
-    // admin activity log only, where that level of detail is useful.
-    const breakdown = sortedKeys
-      .map((monthKey, i) => `${monthLabelOf(monthKey)} +${fmt(addedByMonth[i])}`)
-      .join(", ");
-    logActivity(`Recorded ${fmt(amount)} for ${member.name} — ${breakdown} (oldest dues first)`);
-
-    // Push notification: one grand total (dynamically summed across every
-    // month touched, not just the raw entered amount) plus a plain,
-    // amount-free list of the months covered — never repeats the figure.
-    const monthList = sortedKeys.map(monthLabelOf).join(", ");
-    notifyAll("Payment Recorded", `${fmt(totalAdded)} — ${member.name} (${monthList})`);
-  };
-
   const doUploadReceipt = async (member, monthKey, file) => {
     const monthInfo = MONTHS.find((mo) => mo.key === monthKey);
     const monthLabel = monthInfo ? `${monthInfo.label} ${monthInfo.year}` : monthKey;
@@ -1681,16 +1589,14 @@ export default function App() {
           title="Record Payment"
           label={(() => {
             const existing = payments[modal.payload.member.id]?.[modal.payload.month.key] || 0;
-            const base = `${modal.payload.member.name} — ${modal.payload.month.label} ${modal.payload.month.year}`;
-            return existing > 0
-              ? `${base} (currently ${fmt(existing)} recorded — enter the NEW installment amount received; oldest unpaid month gets settled first. Late fees are recorded separately.)`
-              : `${base} — installment amount received now (oldest unpaid month gets settled first. Late fees are recorded separately.)`;
+            const owed = modal.payload.member.shares * rateForMonth(MONTHS.findIndex((mo) => mo.key === modal.payload.month.key));
+            return `${modal.payload.member.name} — ${modal.payload.month.label} ${modal.payload.month.year}. Enter the total paid for this month (due ${fmt(owed)}${existing > 0 ? `, currently ${fmt(existing)} recorded` : ""}). Late fees are recorded separately.`;
           })()}
-          initial={0}
+          initial={payments[modal.payload.member.id]?.[modal.payload.month.key] || 0}
           allowClear
           onClose={() => setModal(null)}
           onSave={async (val) => {
-            await doRecordPaymentFIFO(modal.payload.member.id, modal.payload.month.key, val);
+            await doSetPayment(modal.payload.member.id, modal.payload.month.key, val);
             setModal(null);
           }}
         />
