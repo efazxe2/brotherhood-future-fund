@@ -24,20 +24,49 @@ const TOTAL_SHARES_FALLBACK = 32;
 const BASE_RATE = 5000;
 const SEP_MAINTENANCE = 50;
 
-const MONTHS = [
-  { key: "2026-09", label: "SEP", year: "2026" },
-  { key: "2026-10", label: "OCT", year: "2026" },
-  { key: "2026-11", label: "NOV", year: "2026" },
-  { key: "2026-12", label: "DEC", year: "2026" },
-  { key: "2027-01", label: "JAN", year: "2027" },
-  { key: "2027-02", label: "FEB", year: "2027" },
-  { key: "2027-03", label: "MAR", year: "2027" },
-  { key: "2027-04", label: "APR", year: "2027" },
-  { key: "2027-05", label: "MAY", year: "2027" },
-  { key: "2027-06", label: "JUN", year: "2027" },
-  { key: "2027-07", label: "JUL", year: "2027" },
-  { key: "2027-08", label: "AUG", year: "2027" },
-];
+// A fund "year" is a Sep–Aug cycle, identified by the year it STARTS in
+// (2026 = Sep 2026 – Aug 2027). MONTHS always holds the 12 months of the cycle
+// currently being viewed; the App calls setActiveCycle() on every render so
+// everything that reads MONTHS (tables, charts, exports, PDF) follows the
+// year picker without having to thread a prop through every component.
+const FIRST_CYCLE = 2026;
+const CYCLE_MONTH_LABELS = ["SEP", "OCT", "NOV", "DEC", "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG"];
+const MONTHS = [];
+const ACTIVE_CYCLE = { startYear: FIRST_CYCLE };
+
+function buildCycleMonths(startYear) {
+  return CYCLE_MONTH_LABELS.map((label, i) => {
+    const monthNum = ((8 + i) % 12) + 1; // 9,10,11,12,1,2,...,8
+    const year = i < 4 ? startYear : startYear + 1;
+    return { key: `${year}-${String(monthNum).padStart(2, "0")}`, label, year: String(year) };
+  });
+}
+
+function setActiveCycle(startYear) {
+  if (ACTIVE_CYCLE.startYear === startYear && MONTHS.length === 12) return;
+  ACTIVE_CYCLE.startYear = startYear;
+  MONTHS.length = 0;
+  MONTHS.push(...buildCycleMonths(startYear));
+}
+setActiveCycle(FIRST_CYCLE);
+
+// Dhaka-calendar cycle that today belongs to (Sep–Dec -> this year, Jan–Aug -> last year).
+function currentCycleStartYear() {
+  const { year, month } = dhakaNowParts();
+  return Math.max(FIRST_CYCLE, month >= 9 ? year : year - 1);
+}
+const cycleLabel = (y) => `${y}\u2013${String(y + 1).slice(2)}`;
+const cycleRange = (y = ACTIVE_CYCLE.startYear) => ({ start: `${y}-09-01`, end: `${y + 1}-08-31` });
+const clampToCycle = (dateStr, y) => {
+  const { start, end } = cycleRange(y);
+  return dateStr < start ? start : dateStr > end ? end : dateStr;
+};
+const inCycleDate = (dateStr, y) => {
+  if (!dateStr) return false;
+  const { start, end } = cycleRange(y);
+  const d = String(dateStr).slice(0, 10);
+  return d >= start && d <= end;
+};
 
 const rateForMonth = (idx) => (idx === 0 ? BASE_RATE + SEP_MAINTENANCE : BASE_RATE);
 
@@ -317,7 +346,7 @@ function generateMemberStatementPDF(member, stats, payments) {
   doc.setFont("helvetica", "normal");
   doc.setFontSize(10);
   doc.setTextColor(100, 105, 120);
-  doc.text("Sep 2026 — Aug 2027 Cycle · Member Statement", margin, y);
+  doc.text(`Sep ${MONTHS[0].year} — Aug ${MONTHS[11].year} Cycle · Member Statement`, margin, y);
   y += 30;
 
   doc.setDrawColor(220, 220, 225);
@@ -600,6 +629,13 @@ export default function App() {
   const [maintenanceExpenses, setMaintenanceExpenses] = useState([]);
   const [bankInterest, setBankInterest] = useState([]);
   const [lateFeeEntries, setLateFeeEntries] = useState([]);
+  const [selectedCycle, setSelectedCycle] = useState(currentCycleStartYear());
+  const [dataCycle, setDataCycle] = useState(currentCycleStartYear());
+  // Keep MONTHS in step with the data actually on screen (not the picker), so a
+  // year switch swaps months and data together once the fetch lands.
+  setActiveCycle(dataCycle);
+  const cycleKey = String(dataCycle);
+  const isPastCycle = dataCycle < currentCycleStartYear();
   const [loaded, setLoaded] = useState(false);
   const [splashDone, setSplashDone] = useState(false);
   const [connError, setConnError] = useState(false);
@@ -643,10 +679,12 @@ export default function App() {
     }
     setConnError(false);
 
+    const cycle = selectedCycle;
+    const cycleMonthKeys = new Set(buildCycleMonths(cycle).map((mo) => mo.key));
     const paymentsObj = {};
     const paymentTimestampsObj = {};
     const receiptsObj = {};
-    (paymentsRes.data || []).forEach((row) => {
+    (paymentsRes.data || []).filter((row) => cycleMonthKeys.has(row.month_key)).forEach((row) => {
       if (!paymentsObj[row.member_id]) paymentsObj[row.member_id] = {};
       paymentsObj[row.member_id][row.month_key] = Number(row.amount);
       if (!paymentTimestampsObj[row.member_id]) paymentTimestampsObj[row.member_id] = {};
@@ -660,7 +698,7 @@ export default function App() {
     const lateFeesObj = {};
     const lateFeesPaidObj = {};
     const lateFeeReceiptsObj = {};
-    (lateFeesRes.data || []).forEach((row) => {
+    (lateFeesRes.data || []).filter((row) => String(row.cycle ?? FIRST_CYCLE) === String(cycle)).forEach((row) => {
       lateFeesObj[row.member_id] = Number(row.amount);
       lateFeesPaidObj[row.member_id] = Number(row.paid || 0);
       lateFeeReceiptsObj[row.member_id] = Array.isArray(row.receipt_paths) ? row.receipt_paths : [];
@@ -677,11 +715,12 @@ export default function App() {
       notices: noticesRes.data || [],
       activityLog: activityRes.data || [],
       goldRates: goldRatesRes.data || [],
-      maintenanceExpenses: expensesRes.data || [],
-      bankInterest: interestRes.data || [],
-      lateFeeEntries: lateFeeEntriesRes.data || [],
+      maintenanceExpenses: (expensesRes.data || []).filter((r) => inCycleDate(r.expense_date, cycle)),
+      bankInterest: (interestRes.data || []).filter((r) => inCycleDate(r.entry_date, cycle)),
+      lateFeeEntries: (lateFeeEntriesRes.data || []).filter((r) => inCycleDate(r.entry_date, cycle)),
+      cycle,
     };
-  }, []);
+  }, [selectedCycle]);
 
 
   useEffect(() => {
@@ -702,6 +741,7 @@ export default function App() {
         setMaintenanceExpenses(d.maintenanceExpenses);
         setBankInterest(d.bankInterest);
         setLateFeeEntries(d.lateFeeEntries);
+        setDataCycle(d.cycle);
       }
       if (!cancelled) setLoaded(true);
     })();
@@ -709,9 +749,10 @@ export default function App() {
   }, [fetchAll]);
 
   useEffect(() => {
+    let stale = false;
     const refetch = async () => {
       const d = await fetchAll();
-      if (d) {
+      if (d && !stale) {
         setMembers(d.members);
         setPayments(d.payments);
         setPaymentTimestamps(d.paymentTimestamps);
@@ -725,6 +766,7 @@ export default function App() {
         setMaintenanceExpenses(d.maintenanceExpenses);
         setBankInterest(d.bankInterest);
         setLateFeeEntries(d.lateFeeEntries);
+        setDataCycle(d.cycle);
       }
     };
 
@@ -741,7 +783,7 @@ export default function App() {
       .on("postgres_changes", { event: "*", schema: "public", table: "late_fee_entries" }, refetch)
       .subscribe();
 
-    return () => { supabase.removeChannel(channel); };
+    return () => { stale = true; supabase.removeChannel(channel); };
   }, [fetchAll]);
 
   const logActivity = async (action) => {
@@ -854,6 +896,7 @@ export default function App() {
     const st = memberStats(m, payments, lateFees, elapsed, penaltyPool, totalShares, lateFeesPaid);
     statsById[m.id] = st;
     const overdue = computeOverdueAlert(m, payments, currentMonthKey);
+    if (isPastCycle) overdue.tier = null; // finished year: history, not live alerts
     overdueById[m.id] = overdue;
     const badges = computeMemberBadges(m, members);
     if (monthlyBadgesById[m.id]) badges.push(monthlyBadgesById[m.id]);
@@ -905,7 +948,7 @@ export default function App() {
         Math.round(st.equity), st.status,
       ];
     })];
-    downloadCSV(`bff-members-${todayStamp()}.csv`, rows);
+    downloadCSV(`bff-members-${cycleLabel(dataCycle)}-${todayStamp()}.csv`, rows);
     logActivity("Exported members summary (CSV)");
   };
 
@@ -922,7 +965,7 @@ export default function App() {
     );
     const grandTotal = monthTotals.reduce((s, v) => s + v, 0);
     rows.push(["TOTAL", "", ...monthTotals, grandTotal]);
-    downloadCSV(`bff-payments-${todayStamp()}.csv`, rows);
+    downloadCSV(`bff-payments-${cycleLabel(dataCycle)}-${todayStamp()}.csv`, rows);
     logActivity("Exported payments tracker (CSV)");
   };
 
@@ -1024,7 +1067,7 @@ export default function App() {
     const next = [...(lateFeeReceipts[member.id] || []), path];
     const { error: dbErr } = await supabase
       .from("late_fees")
-      .upsert({ member_id: member.id, amount: charged, receipt_paths: next }, { onConflict: "member_id" });
+      .upsert({ member_id: member.id, cycle: cycleKey, amount: charged, receipt_paths: next }, { onConflict: "member_id,cycle" });
     if (dbErr) {
       await supabase.storage.from("receipts").remove([path]);
       showToast("Couldn't save receipt");
@@ -1040,7 +1083,7 @@ export default function App() {
     const next = (lateFeeReceipts[member.id] || []).filter((x) => x !== path);
     const { error } = await supabase
       .from("late_fees")
-      .upsert({ member_id: member.id, amount: charged, receipt_paths: next }, { onConflict: "member_id" });
+      .upsert({ member_id: member.id, cycle: cycleKey, amount: charged, receipt_paths: next }, { onConflict: "member_id,cycle" });
     if (error) { showToast("Couldn't remove receipt"); return; }
     showToast("Late fee receipt removed");
     logActivity(`Removed late fee receipt for ${member.name}`);
@@ -1063,10 +1106,12 @@ export default function App() {
     const { error: dbError } = await supabase
       .from("payments")
       .update({ receipt_path: null })
+      .in("month_key", MONTHS.map((mo) => mo.key))
       .not("receipt_path", "is", null);
     const { error: lfDbError } = await supabase
       .from("late_fees")
       .update({ receipt_paths: [] })
+      .eq("cycle", cycleKey)
       .not("receipt_paths", "is", null);
     if (dbError || lfDbError) { showToast("Files deleted, but couldn't clear attachments"); return; }
 
@@ -1125,7 +1170,7 @@ export default function App() {
     }
     const { error } = await supabase
       .from("late_fees")
-      .upsert({ member_id: memberId, amount }, { onConflict: "member_id" });
+      .upsert({ member_id: memberId, cycle: cycleKey, amount }, { onConflict: "member_id,cycle" });
     if (error) { showToast("Couldn't update late fee"); return; }
     showToast("Late fee updated");
     const name = member ? member.name : "a member";
@@ -1149,7 +1194,7 @@ export default function App() {
     const newTotal = (lateFees[memberId] || 0) + amount;
     const { error } = await supabase
       .from("late_fees")
-      .upsert({ member_id: memberId, amount: newTotal }, { onConflict: "member_id" });
+      .upsert({ member_id: memberId, cycle: cycleKey, amount: newTotal }, { onConflict: "member_id,cycle" });
     if (error) {
       showToast("Entry saved, but couldn't update the total — use Edit Late Fee");
       return false;
@@ -1173,7 +1218,7 @@ export default function App() {
     if (delErr) { showToast("Couldn't remove late fee entry"); return; }
     const { error } = await supabase
       .from("late_fees")
-      .upsert({ member_id: entry.member_id, amount: newTotal }, { onConflict: "member_id" });
+      .upsert({ member_id: entry.member_id, cycle: cycleKey, amount: newTotal }, { onConflict: "member_id,cycle" });
     if (error) { showToast("Entry removed, but couldn't update the total — use Edit Late Fee"); return; }
     showToast("Late fee entry removed");
     logActivity(`Removed late fee entry for ${name}: ${fmt(entry.amount)} on ${entry.entry_date} — ${entry.description || ""}`);
@@ -1193,7 +1238,7 @@ export default function App() {
     }
     const { error } = await supabase
       .from("late_fees")
-      .upsert({ member_id: memberId, amount: charged, paid: totalPaid }, { onConflict: "member_id" });
+      .upsert({ member_id: memberId, cycle: cycleKey, amount: charged, paid: totalPaid }, { onConflict: "member_id,cycle" });
     if (error) { showToast("Couldn't record late fee payment"); return false; }
     showToast("Late fee payment recorded");
     const name = member ? member.name : "a member";
@@ -1314,7 +1359,29 @@ export default function App() {
               }}>
                 Brotherhood Future Fund
               </div>
-              <div style={{ fontSize: 12.5, color: "#5b6478", marginTop: 1 }}>Sep 2026 — Aug 2027 Cycle</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 3, flexWrap: "wrap" }}>
+                <div style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
+                  <select
+                    value={selectedCycle}
+                    onChange={(e) => setSelectedCycle(Number(e.target.value))}
+                    aria-label="Select fund year"
+                    style={{
+                      appearance: "none", WebkitAppearance: "none",
+                      background: "rgba(212,175,55,0.1)", border: "1px solid rgba(212,175,55,0.35)",
+                      color: "#D4AF37", fontSize: 12, fontWeight: 800, borderRadius: 999,
+                      padding: "4px 24px 4px 11px", cursor: "pointer", outline: "none",
+                    }}
+                  >
+                    {Array.from({ length: currentCycleStartYear() - FIRST_CYCLE + 1 }, (_, i) => currentCycleStartYear() - i).map((y) => (
+                      <option key={y} value={y} style={{ background: "#0b0f18", color: "#f4f6fb" }}>
+                        {cycleLabel(y)}{y === currentCycleStartYear() ? " (current)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown size={12} color="#D4AF37" style={{ position: "absolute", right: 8, pointerEvents: "none" }} />
+                </div>
+                <span style={{ fontSize: 12.5, color: "#5b6478" }}>Sep {dataCycle} — Aug {dataCycle + 1}</span>
+              </div>
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1361,6 +1428,22 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {isPastCycle && (
+          <div style={{
+            margin: "6px 16px 0", padding: "9px 12px", borderRadius: 10, fontSize: 12.5, lineHeight: 1.4,
+            background: "rgba(212,175,55,0.08)", border: "1px solid rgba(212,175,55,0.3)", color: "#e6c65c",
+            display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10,
+          }}>
+            <span>Viewing the {cycleLabel(dataCycle)} year — a finished cycle. Late fees, expenses and interest shown are only for this year.</span>
+            <button
+              onClick={() => setSelectedCycle(currentCycleStartYear())}
+              style={{ background: "none", border: "none", color: "#D4AF37", fontWeight: 800, fontSize: 12.5, cursor: "pointer", whiteSpace: "nowrap", padding: 0 }}
+            >
+              Current year
+            </button>
+          </div>
+        )}
 
         {connError && (
           <div style={{ margin: "4px 16px 0", padding: "8px 12px", borderRadius: 10, background: "rgba(248,113,113,0.1)", border: "1px solid rgba(248,113,113,0.3)", color: "#f87171", fontSize: 12 }}>
@@ -3208,7 +3291,7 @@ function BankBalanceCard({
 function AddInterestModal({ onClose, onSave }) {
   const [description, setDescription] = useState("");
   const [amount, setAmount] = useState("");
-  const [dateStr, setDateStr] = useState(todayStamp());
+  const [dateStr, setDateStr] = useState(clampToCycle(todayStamp()));
 
   const submit = () => {
     const trimmed = description.trim();
@@ -3232,7 +3315,7 @@ function AddInterestModal({ onClose, onSave }) {
         <label style={labelStyle}>Amount (৳)</label>
         <input type="number" min="0" value={amount} onChange={(e) => setAmount(e.target.value)} style={{ ...inputStyle, marginBottom: 16 }} />
         <label style={labelStyle}>Date</label>
-        <input type="date" value={dateStr} onChange={(e) => setDateStr(e.target.value)} style={{ ...inputStyle, marginBottom: 22 }} />
+        <input type="date" min={cycleRange().start} max={cycleRange().end} value={dateStr} onChange={(e) => setDateStr(e.target.value)} style={{ ...inputStyle, marginBottom: 22 }} />
         <button onClick={submit} className="bff-primarybtn">Save Interest Entry</button>
       </div>
     </ModalShell>
@@ -3368,7 +3451,7 @@ function MaintenanceFundLedger({ maintenanceFeeCollected, maintenanceExpenses, i
 function AddExpenseModal({ onClose, onSave }) {
   const [description, setDescription] = useState("");
   const [amount, setAmount] = useState("");
-  const [dateStr, setDateStr] = useState(todayStamp());
+  const [dateStr, setDateStr] = useState(clampToCycle(todayStamp()));
 
   const submit = () => {
     const trimmed = description.trim();
@@ -3389,7 +3472,7 @@ function AddExpenseModal({ onClose, onSave }) {
         <label style={labelStyle}>Amount (৳)</label>
         <input type="number" min="0" value={amount} onChange={(e) => setAmount(e.target.value)} style={{ ...inputStyle, marginBottom: 16 }} />
         <label style={labelStyle}>Date</label>
-        <input type="date" value={dateStr} onChange={(e) => setDateStr(e.target.value)} style={{ ...inputStyle, marginBottom: 22 }} />
+        <input type="date" min={cycleRange().start} max={cycleRange().end} value={dateStr} onChange={(e) => setDateStr(e.target.value)} style={{ ...inputStyle, marginBottom: 22 }} />
         <button onClick={submit} className="bff-primarybtn">Save Expense</button>
       </div>
     </ModalShell>
@@ -3992,7 +4075,7 @@ function SummaryRow({ icon, label, value, color }) {
 
 function AddLateFeeEntryModal({ member, onClose, onSave }) {
   const [amount, setAmount] = useState("");
-  const [dateStr, setDateStr] = useState(todayStamp());
+  const [dateStr, setDateStr] = useState(clampToCycle(todayStamp()));
   const [description, setDescription] = useState("");
 
   const submit = () => {
@@ -4015,7 +4098,7 @@ function AddLateFeeEntryModal({ member, onClose, onSave }) {
         <label style={labelStyle}>Amount (৳)</label>
         <input autoFocus type="number" min="0" value={amount} onChange={(e) => setAmount(e.target.value)} style={{ ...inputStyle, marginBottom: 16 }} />
         <label style={labelStyle}>Date</label>
-        <input type="date" value={dateStr} onChange={(e) => setDateStr(e.target.value)} style={{ ...inputStyle, marginBottom: 16 }} />
+        <input type="date" min={cycleRange().start} max={cycleRange().end} value={dateStr} onChange={(e) => setDateStr(e.target.value)} style={{ ...inputStyle, marginBottom: 16 }} />
         <label style={labelStyle}>Description</label>
         <textarea
           value={description}
